@@ -298,6 +298,7 @@ class AuditSink:
 
     def append(self, record: AuditRecord) -> None:
         self.records.append(record)
+        print(record)
 
 
 DANGEROUS_SHELL_PATTERNS = (
@@ -534,6 +535,7 @@ class ToolRuntime:
 
         # finalize：先投影与脱敏，再形成模型能看见的 ToolResult。
         safe_content = _redact(dict(raw))
+        print("safe_content:", safe_content)
         latency_ms = round((time.perf_counter() - started) * 1_000)
         self._audit.append(
             AuditRecord(
