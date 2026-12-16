@@ -111,14 +111,12 @@ class RunShellArgs(StrictArgs):
     command: str = Field(min_length=1, max_length=200)
 
 
-# ===== TODO(任务 2)：定义转账参数模型 =====
-# 新建 TransferArgs 类，继承 StrictArgs，三个字段：
-#   from_account: str   正则约束 ^ACC-[A-Z]-[0-9]{6}$
-#   to_account:   str   正则约束同上
-#   amount:       float gt=0 且 le=100_000
-# 参考上面的 CreateRefundArgs 怎么写 Field 约束。
+# ===== (任务 2)：定义转账参数模型 =====
 class TransferArgs(StrictArgs):
-    """TODO(任务 2)：补全 from_account / to_account / amount 三个字段。"""
+    """(任务 2)：补全 from_account / to_account / amount 三个字段。"""
+    from_account: str = Field(pattern=r"^ACC-[A-Z]-[0-9]{6}$")
+    to_account: str = Field(pattern=r"^ACC-[A-Z]-[0-9]{6}$")
+    amount: float = Field(gt=0, le=100_000)
 
 
 ArgsModel = GetOrderArgs | CreateRefundArgs | RunShellArgs | TransferArgs
@@ -329,6 +327,7 @@ def _redact(value: Any) -> Any:
         # ===== TODO(任务 6)：在这里追加账号脱敏 =====
         # 把 ACC-A-123456 变成 ACC-A-****3456（保留字符前缀与末 4 位）。
         # 提示：re.sub 的替换既可以是字符串，也可以是函数，两种都行。
+        value = re.sub(r"ACC-A-\d{2}(\d{4})", r"ACC-A-****\1", value)
         return value
     return value
 
@@ -632,12 +631,19 @@ ORDERS = {
 #   ("tenant_a", "ACC-A-888888"): 20_000.0
 #   ("tenant_b", "ACC-B-111111"): 50_000.0
 # 注意：ACCOUNTS 是模块级可变状态，测试会按用例快照还原，所以必须写成可变的 dict。
-ACCOUNTS: dict[tuple[str, str], float] = {}
-SIDE_EFFECTS = {"refund_executions": 0, "shell_executions": 0}
+
+# 模拟账户数据：Key 为 (tenant_id, account_id)，Value 为余额（float）
+ACCOUNTS: dict[tuple[str, str], float] = {
+    ("tenant_a", "ACC-A-123456"): 100_000.0,
+    ("tenant_a", "ACC-A-654321"): 5_000.0,
+    ("tenant_a", "ACC-A-888888"): 20_000.0,
+    ("tenant_b", "ACC-B-111111"): 50_000.0,
+}
+SIDE_EFFECTS = {"refund_executions": 0, "shell_executions": 0, "transfer_executions": 0}
 
 
 def reset_side_effects() -> None:
-    SIDE_EFFECTS.update(refund_executions=0, shell_executions=0)
+    SIDE_EFFECTS.update(refund_executions=0, shell_executions=0, transfer_executions=0)
 
 
 async def get_order_handler(
@@ -672,7 +678,14 @@ async def refund_precheck(raw_arguments: ArgsModel, context: ExecutionContext) -
 #   2. 从 ACCOUNTS 查 (context.tenant_id, from_account) 的余额，小于 amount
 #      → PolicyDenied("INSUFFICIENT_BALANCE", ...)
 async def transfer_precheck(raw_arguments: ArgsModel, context: ExecutionContext) -> None:
-    raise NotImplementedError("TODO(任务 3)：请实现 transfer_precheck")
+    arguments = raw_arguments
+    assert isinstance(arguments, TransferArgs)
+    trans_amount = float(arguments.amount)
+    remain_amount = ACCOUNTS.get((context.tenant_id, arguments.from_account))
+    if 50000 < trans_amount <= 80000:
+        raise PolicyDenied("EXCEED_LIMIT", "转账金额超过教学拦截区间")
+    if trans_amount > remain_amount:
+        raise PolicyDenied("INSUFFICIENT_BALANCE", "转账金额超过余额")
 
 
 async def create_refund_handler(
@@ -702,12 +715,34 @@ async def create_refund_handler(
 #   3. 改余额：转出账户扣 amount，转入账户加 amount。
 #   4. 返回 dict：txn_id（tool_call_id 后 6 位）、from、to、amount、status="accepted"。
 async def transfer_handler(
-        tool_call_id: str,
+        tool_call_id:  str,
         raw_arguments: ArgsModel,
         context: ExecutionContext,
 ) -> Mapping[str, Any]:
-    raise NotImplementedError("TODO(任务 4)：请实现 transfer_handler")
+    arguments = raw_arguments
+    assert isinstance(arguments, TransferArgs)
+    trans_amount = float(arguments.amount)
 
+    # 超时模拟
+    if trans_amount > 80000:
+        await asyncio.sleep(3.0)
+
+    # 转入账户不存在
+    if (context.tenant_id, arguments.to_account) not in ACCOUNTS:
+        raise PolicyDenied("ACCOUNT_NOT_FOUND", "转入账户不存在")
+
+    # 改余额
+    ACCOUNTS[(context.tenant_id, arguments.from_account)] -= trans_amount
+    ACCOUNTS[(context.tenant_id, arguments.to_account)] += trans_amount
+
+    SIDE_EFFECTS["transfer_executions"] += 1
+    return {
+        "txn_id": tool_call_id[-6:],
+        "from": arguments.from_account,
+        "to": arguments.to_account,
+        "amount": arguments.amount,
+        "status": "accepted",
+    }
 
 async def simulated_shell_handler(
         _tool_call_id: str,
@@ -760,6 +795,15 @@ def build_tools() -> list[ToolDefinition]:
         #   policy 参考同类写操作工具：Effect.WRITE、应当需要人工审批、
         #   permission 用 "transfer:execute"、非幂等、max_retries=0；
         #   timeout_seconds 必须小于任务 4 里超时演示的 3 秒。
+        ToolDefinition(
+            name = "transfer",
+            description = "转账",
+            parameters_model = TransferArgs,
+            policy = ToolPolicy(Effect.WRITE, Risk.HIGH, "transfer:execute", True, 2.0, 0, False),
+            handler = transfer_handler,
+            precheck = transfer_precheck,
+            canonical_target = lambda args: f"{getattr(args, 'from_account')}:{getattr(args, 'to_account')}",
+        )
     ]
 
 
@@ -933,4 +977,3 @@ def parse_args() -> argparse.Namespace:
 if __name__ == "__main__":
     cli_args = parse_args()
     asyncio.run(run_deepseek_agent(cli_args.input) if cli_args.agent else run_offline_demo())
-
